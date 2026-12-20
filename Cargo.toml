@@ -1,0 +1,40 @@
+[package]
+name = "limb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[lints.cargo]
+unused_dependencies = "deny"
+
+[lints.rust]
+# Win32 FFI requires unsafe blocks; every unsafe call is isolated in `mod win32`.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+float_cmp = "warn"
+let_underscore_must_use = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
