@@ -1,3 +1,5 @@
+<img src="src/app/logo.svg" width="96" height="96" alt="LIMB cursor logo">
+
 # LIMB
 
 **L**ive **I**nterpolated **M**otion **B**lur for the mouse cursor on Windows 11.
