@@ -718,7 +718,7 @@ mod blur {
     reason = "Win32 overlay, raw input, cursor hiding, DWM, band check, DPI, and registry FFI lives here"
 )]
 mod win32 {
-    use core::ffi::c_void;
+    use core::ffi::{c_char, c_void};
     use core::ptr;
     use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
     use std::mem::DropGuard;
@@ -1089,7 +1089,7 @@ mod win32 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> Handle;
-        fn GetProcAddress(h_module: Handle, lp_proc_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: Handle, lp_proc_name: *const c_char) -> *mut c_void;
         fn GetModuleFileNameW(h_module: Handle, lp_filename: *mut u16, n_size: u32) -> u32;
         fn CreateMutexW(
             lp_mutex_attributes: *const c_void,
@@ -1423,7 +1423,7 @@ mod win32 {
             return None;
         }
         // SAFETY: Queries the private `user32!GetWindowBand` export with a NUL-terminated name.
-        let proc_ptr = unsafe { GetProcAddress(module, b"GetWindowBand\0".as_ptr()) };
+        let proc_ptr = unsafe { GetProcAddress(module, c"GetWindowBand".as_ptr()) };
         if proc_ptr.is_null() {
             return None;
         }
@@ -3399,6 +3399,23 @@ mod win32 {
         wide.push(0);
         wide
     }
+    fn disable_timer_throttling() {
+        let throttling = PowerThrottlingState {
+            version: POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            state_mask: 0,
+        };
+        let throttle_bytes = u32::try_from(size_of::<PowerThrottlingState>()).unwrap_or(12);
+        // SAFETY: Lets Windows 11 honor 1 ms timer resolution for this windowless background process.
+        let _pt = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                PROCESS_POWER_THROTTLING,
+                (&raw const throttling).cast::<c_void>(),
+                throttle_bytes,
+            )
+        };
+    }
 
     pub(crate) fn run() {
         let Some(mutex) = acquire_single_instance() else {
@@ -3424,21 +3441,7 @@ mod win32 {
             let _old = unsafe { SetUnhandledExceptionFilter(prev) };
         });
 
-        let throttling = PowerThrottlingState {
-            version: POWER_THROTTLING_CURRENT_VERSION,
-            control_mask: POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-            state_mask: 0,
-        };
-        let throttle_bytes = u32::try_from(size_of::<PowerThrottlingState>()).unwrap_or(12);
-        // SAFETY: Lets Windows 11 honor 1 ms timer resolution for this windowless background process.
-        let _pt = unsafe {
-            SetProcessInformation(
-                GetCurrentProcess(),
-                PROCESS_POWER_THROTTLING,
-                (&raw const throttling).cast::<c_void>(),
-                throttle_bytes,
-            )
-        };
+        disable_timer_throttling();
         register_autostart();
 
         let (Some(moved), Some(mouse_wake), Some(hide_changed)) =
