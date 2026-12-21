@@ -785,6 +785,7 @@ mod win32 {
     const BI_RGB: u32 = 0;
     const DIB_RGB_COLORS: u32 = 0;
     const SM_CXCURSOR: i32 = 13;
+    const SM_CXSMICON: i32 = 49;
     const SM_CXVIRTUALSCREEN: i32 = 78;
     const SM_CYVIRTUALSCREEN: i32 = 79;
     const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
@@ -871,6 +872,8 @@ mod win32 {
     static RECHECK_FRONT: AtomicBool = AtomicBool::new(false);
     static MOUSE_WAKE_HANDLE: AtomicUsize = AtomicUsize::new(0);
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+    static TRAY_ICON: AtomicUsize = AtomicUsize::new(0);
+    const LOGO_ICO: &[u8] = include_bytes!("app/logo.ico");
 
     #[repr(transparent)]
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1368,6 +1371,16 @@ mod win32 {
         fn IntersectRect(dst: *mut Rect, src1: *const Rect, src2: *const Rect) -> i32;
         fn UnionRect(dst: *mut Rect, src1: *const Rect, src2: *const Rect) -> i32;
         fn LoadIconW(h_instance: Handle, icon_name: *const u16) -> Handle;
+        fn CreateIconFromResourceEx(
+            resource_bits: *mut u8,
+            resource_size: u32,
+            icon: i32,
+            version: u32,
+            cx_desired: i32,
+            cy_desired: i32,
+            flags: u32,
+        ) -> Handle;
+        fn DestroyIcon(icon: Handle) -> i32;
         fn CreatePopupMenu() -> Handle;
         fn AppendMenuW(menu: Handle, flags: u32, item_id: usize, item: *const u16) -> i32;
         fn TrackPopupMenu(
@@ -3395,10 +3408,16 @@ mod win32 {
 
     struct Tray {
         hwnd: Handle,
+        icon: Handle,
+        owns_icon: bool,
     }
 
     impl Tray {
         fn create(h_instance: Handle) -> Option<Self> {
+            let logo_icon = load_logo_icon();
+            // SAFETY: Falls back to the shared stock icon if the embedded logo fails to load.
+            let icon = logo_icon
+                .unwrap_or_else(|| unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) });
             let class_name = to_wide_nul("LIMB_TrayIcon");
             let wc = WndClassW {
                 style: 0,
@@ -3441,8 +3460,13 @@ mod win32 {
             // SAFETY: Registers the shell's broadcast message for explorer restarts.
             let taskbar_msg = unsafe { RegisterWindowMessageW(taskbar_name.as_ptr()) };
             TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Release);
-            let tray = Self { hwnd };
-            if !add_tray_icon(hwnd) {
+            TRAY_ICON.store(icon.addr(), Ordering::Release);
+            let tray = Self {
+                hwnd,
+                icon,
+                owns_icon: logo_icon.is_some(),
+            };
+            if !add_tray_icon(hwnd, icon) {
                 return None;
             }
             Some(tray)
@@ -3451,8 +3475,13 @@ mod win32 {
 
     impl Drop for Tray {
         fn drop(&mut self) {
-            remove_tray_icon(self.hwnd);
+            remove_tray_icon(self.hwnd, self.icon);
             TASKBAR_CREATED_MSG.store(0, Ordering::Release);
+            TRAY_ICON.store(0, Ordering::Release);
+            if self.owns_icon {
+                // SAFETY: Owned icon created in `load_logo_icon`.
+                let _ = unsafe { DestroyIcon(self.icon) };
+            }
             // SAFETY: Owned hidden window created in `Tray::create`.
             if unsafe { DestroyWindow(self.hwnd) } == 0 {
                 // Best-effort cleanup.
@@ -3460,14 +3489,68 @@ mod win32 {
         }
     }
 
-    fn notify_data(hwnd: Handle) -> NotifyIconDataW {
+    /// Picks the ICO directory entry whose size best fits `target` pixels.
+    fn pick_icon_image(ico: &[u8], target: u32) -> Option<&[u8]> {
+        let count = u16::from_le_bytes(ico.get(4..6)?.try_into().ok()?);
+        let mut best: Option<(u32, &[u8])> = None;
+        for i in 0..usize::from(count) {
+            let entry_start = i.saturating_mul(16).saturating_add(6);
+            let Some(entry) = ico.get(entry_start..entry_start.saturating_add(16)) else {
+                continue;
+            };
+            let raw_width = *entry.first()?;
+            // ICO stores 256 as 0 in the single-byte width field.
+            let width = if raw_width == 0 {
+                256
+            } else {
+                u32::from(raw_width)
+            };
+            let size = u32::from_le_bytes(entry.get(8..12)?.try_into().ok()?);
+            let offset = u32::from_le_bytes(entry.get(12..16)?.try_into().ok()?);
+            let start = usize::try_from(offset).ok()?;
+            let len = usize::try_from(size).ok()?;
+            let data = ico.get(start..start.checked_add(len)?)?;
+            let take = match best {
+                None => true,
+                Some((best_w, _)) => is_better_icon_size(best_w, width, target),
+            };
+            if take {
+                best = Some((width, data));
+            }
+        }
+        best.map(|(_, data)| data)
+    }
+
+    /// Smallest size at or above `target` wins; otherwise the largest available.
+    fn is_better_icon_size(current: u32, candidate: u32, target: u32) -> bool {
+        match (current >= target, candidate >= target) {
+            (true, true) => candidate < current,
+            (false, true) => true,
+            (false, false) => candidate > current,
+            (true, false) => false,
+        }
+    }
+
+    fn load_logo_icon() -> Option<Handle> {
+        // SAFETY: Queries the system small-icon size used by the notification area.
+        let target = u32::try_from(unsafe { GetSystemMetrics(SM_CXSMICON) })
+            .unwrap_or(32)
+            .max(16);
+        let data = pick_icon_image(LOGO_ICO, target)?;
+        let size = u32::try_from(data.len()).ok()?;
+        // SAFETY: `data` is one complete icon image within the embedded ICO file.
+        let icon = unsafe {
+            CreateIconFromResourceEx(data.as_ptr().cast_mut(), size, 1, 0x0003_0000, 0, 0, 0)
+        };
+        (!icon.is_null()).then_some(icon)
+    }
+
+    fn notify_data(hwnd: Handle, h_icon: Handle) -> NotifyIconDataW {
         let mut sz_tip = [0u16; 128];
         let title: Vec<u16> = "LIMB".encode_utf16().collect();
         if let Some(dst) = sz_tip.get_mut(..title.len()) {
             dst.copy_from_slice(&title);
         }
-        // SAFETY: Queries the shared stock application icon.
-        let h_icon = unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) };
         NotifyIconDataW {
             cb_size: u32::try_from(size_of::<NotifyIconDataW>()).unwrap_or(0),
             hwnd,
@@ -3487,14 +3570,14 @@ mod win32 {
         }
     }
 
-    fn add_tray_icon(hwnd: Handle) -> bool {
-        let data = notify_data(hwnd);
+    fn add_tray_icon(hwnd: Handle, h_icon: Handle) -> bool {
+        let data = notify_data(hwnd, h_icon);
         // SAFETY: `data` is an initialized NOTIFYICONDATAW with matching `cb_size`.
         unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) != 0 }
     }
 
-    fn remove_tray_icon(hwnd: Handle) {
-        let data = notify_data(hwnd);
+    fn remove_tray_icon(hwnd: Handle, h_icon: Handle) {
+        let data = notify_data(hwnd, h_icon);
         // SAFETY: Removes the icon associated with `hwnd`; absent icon is ignored.
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
     }
@@ -3510,8 +3593,10 @@ mod win32 {
         l_param: isize,
     ) -> isize {
         let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
-        if taskbar_msg != 0 && msg == taskbar_msg {
-            let _ = add_tray_icon(hwnd);
+        let icon_addr = TRAY_ICON.load(Ordering::Acquire);
+        if taskbar_msg != 0 && msg == taskbar_msg && icon_addr != 0 {
+            let icon = ptr::without_provenance_mut(icon_addr);
+            let _ = add_tray_icon(hwnd, icon);
             return 0;
         }
         if msg == WM_TRAY && usize::try_from(TRAY_ID).ok() == Some(w_param) {
@@ -3765,6 +3850,30 @@ mod win32 {
         if BLANK_ACTIVE.load(Ordering::Acquire) {
             reload_cursors();
             set_blank(false);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{LOGO_ICO, pick_icon_image};
+
+        fn png_width(data: &[u8]) -> Option<u32> {
+            let bytes: [u8; 4] = data.get(16..20)?.try_into().ok()?;
+            Some(u32::from_be_bytes(bytes))
+        }
+
+        #[test]
+        fn logo_ico_picks_matching_png_size() {
+            for target in [16u32, 20, 24, 32, 48, 64, 256] {
+                let data = pick_icon_image(LOGO_ICO, target);
+                assert!(data.is_some());
+                if let Some(data) = data {
+                    assert!(data.starts_with(b"\x89PNG\r\n\x1a\n"));
+                    assert_eq!(png_width(data), Some(target));
+                }
+            }
+            // Between sizes, round up to the next available image.
+            assert_eq!(pick_icon_image(LOGO_ICO, 28).and_then(png_width), Some(32));
         }
     }
 }
