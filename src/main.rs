@@ -758,7 +758,6 @@ mod win32 {
     const WM_CONTEXTMENU: u32 = 0x007B;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_RBUTTONUP: u32 = 0x0205;
-    // WM_APP + 1: callback message posted by the tray icon.
     const WM_TRAY: u32 = 0x8001;
     const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
     const WS_POPUP: u32 = 0x8000_0000;
@@ -1128,7 +1127,6 @@ mod win32 {
         h_balloon_icon: Handle,
     }
 
-    // x64 NOTIFYICONDATAW size; Shell_NotifyIconW rejects a mismatched cbSize.
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(size_of::<NotifyIconDataW>() == 976);
 
@@ -3483,13 +3481,10 @@ mod win32 {
                 let _ = unsafe { DestroyIcon(self.icon) };
             }
             // SAFETY: Owned hidden window created in `Tray::create`.
-            if unsafe { DestroyWindow(self.hwnd) } == 0 {
-                // Best-effort cleanup.
-            }
+            let _ = unsafe { DestroyWindow(self.hwnd) };
         }
     }
 
-    /// Picks the ICO directory entry whose size best fits `target` pixels.
     fn pick_icon_image(ico: &[u8], target: u32) -> Option<&[u8]> {
         let count = u16::from_le_bytes(ico.get(4..6)?.try_into().ok()?);
         let mut best: Option<(u32, &[u8])> = None;
@@ -3499,7 +3494,6 @@ mod win32 {
                 continue;
             };
             let raw_width = *entry.first()?;
-            // ICO stores 256 as 0 in the single-byte width field.
             let width = if raw_width == 0 {
                 256
             } else {
@@ -3521,7 +3515,6 @@ mod win32 {
         best.map(|(_, data)| data)
     }
 
-    /// Smallest size at or above `target` wins; otherwise the largest available.
     fn is_better_icon_size(current: u32, candidate: u32, target: u32) -> bool {
         match (current >= target, candidate >= target) {
             (true, true) => candidate < current,
@@ -3582,10 +3575,6 @@ mod win32 {
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
     }
 
-    /// Window procedure for the hidden window that owns the tray icon and its menu.
-    ///
-    /// # Safety
-    /// Must only be invoked by Windows as the registered `WNDCLASSW` callback.
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: Handle,
         msg: u32,
@@ -3643,7 +3632,6 @@ mod win32 {
             // SAFETY: Posts WM_NULL to satisfy the documented menu-dismissal sequence.
             let _ = unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
             if cmd != 0 {
-                // Exit is the only menu item, so any selection quits the message loop.
                 // SAFETY: Posts WM_QUIT to exit the render thread's loop.
                 unsafe { PostQuitMessage(0) };
             }
@@ -3815,7 +3803,6 @@ mod win32 {
         let Some(mut overlay) = Overlay::create(&class_name, h_instance) else {
             return;
         };
-        // Tray is optional: blur still runs if the shell rejects the icon.
         let _tray = Tray::create(h_instance);
         let get_band = load_get_window_band();
         let own_band = window_band(overlay.hwnd, get_band).unwrap_or(0);
@@ -3872,7 +3859,6 @@ mod win32 {
                     assert_eq!(png_width(data), Some(target));
                 }
             }
-            // Between sizes, round up to the next available image.
             assert_eq!(pick_icon_image(LOGO_ICO, 28).and_then(png_width), Some(32));
         }
     }
