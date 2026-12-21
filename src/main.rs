@@ -748,12 +748,19 @@ mod win32 {
     const WAIT_OBJECT_0: u32 = 0;
     const INFINITE: u32 = u32::MAX;
     const PM_REMOVE: u32 = 0x0001;
+    const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
     const WM_QUIT: u32 = 0x0012;
     const WM_ENDSESSION: u32 = 0x0016;
     const WM_SETTINGCHANGE: u32 = 0x001A;
     const WM_DISPLAYCHANGE: u32 = 0x007E;
     const WM_INPUT: u32 = 0x00FF;
+    const WM_CONTEXTMENU: u32 = 0x007B;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    // WM_APP + 1: callback message posted by the tray icon.
+    const WM_TRAY: u32 = 0x8001;
+    const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
@@ -804,7 +811,18 @@ mod win32 {
     const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
     const MAX_SPRITES: usize = 16;
+    const NIF_MESSAGE: u32 = 0x1;
+    const NIF_ICON: u32 = 0x2;
+    const NIF_TIP: u32 = 0x4;
+    const NIM_ADD: u32 = 0x0;
+    const NIM_DELETE: u32 = 0x2;
+    const MF_STRING: u32 = 0x0;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const TPM_NONOTIFY: u32 = 0x0080;
+    const TPM_RETURNCMD: u32 = 0x0100;
+    const TRAY_ID: u32 = 1;
 
+    const IDI_APPLICATION: *const u16 = ptr::without_provenance(32512);
     const HWND_TOPMOST: Handle = ptr::without_provenance_mut(usize::MAX);
     const HKEY_CURRENT_USER: Handle = ptr::without_provenance_mut(usize::MAX - 0x7FFF_FFFE);
     const DPI_AWARE_PER_MONITOR_V2: Handle = ptr::without_provenance_mut(usize::MAX - 3);
@@ -852,6 +870,7 @@ mod win32 {
     static SPRITES_STALE: AtomicBool = AtomicBool::new(false);
     static RECHECK_FRONT: AtomicBool = AtomicBool::new(false);
     static MOUSE_WAKE_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
     #[repr(transparent)]
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1085,6 +1104,30 @@ mod win32 {
         sid: Handle,
         attributes: u32,
     }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct NotifyIconDataW {
+        cb_size: u32,
+        hwnd: Handle,
+        u_id: u32,
+        u_flags: u32,
+        u_callback_message: u32,
+        h_icon: Handle,
+        sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: [u8; 16],
+        h_balloon_icon: Handle,
+    }
+
+    // x64 NOTIFYICONDATAW size; Shell_NotifyIconW rejects a mismatched cbSize.
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<NotifyIconDataW>() == 976);
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -1324,6 +1367,27 @@ mod win32 {
         fn InflateRect(rect: *mut Rect, dx: i32, dy: i32) -> i32;
         fn IntersectRect(dst: *mut Rect, src1: *const Rect, src2: *const Rect) -> i32;
         fn UnionRect(dst: *mut Rect, src1: *const Rect, src2: *const Rect) -> i32;
+        fn LoadIconW(h_instance: Handle, icon_name: *const u16) -> Handle;
+        fn CreatePopupMenu() -> Handle;
+        fn AppendMenuW(menu: Handle, flags: u32, item_id: usize, item: *const u16) -> i32;
+        fn TrackPopupMenu(
+            menu: Handle,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            hwnd: Handle,
+            rect: *const Rect,
+        ) -> i32;
+        fn DestroyMenu(menu: Handle) -> i32;
+        fn GetCursorPos(pt: *mut Point) -> i32;
+        fn SetForegroundWindow(hwnd: Handle) -> i32;
+        fn PostMessageW(hwnd: Handle, msg: u32, w_param: usize, l_param: isize) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn Shell_NotifyIconW(message: u32, data: *const NotifyIconDataW) -> i32;
     }
 
     struct Event(SendHandle);
@@ -3329,6 +3393,180 @@ mod win32 {
         true
     }
 
+    struct Tray {
+        hwnd: Handle,
+    }
+
+    impl Tray {
+        fn create(h_instance: Handle) -> Option<Self> {
+            let class_name = to_wide_nul("LIMB_TrayIcon");
+            let wc = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(tray_wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance,
+                h_icon: ptr::null_mut(),
+                h_cursor: ptr::null_mut(),
+                hbr_background: ptr::null_mut(),
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+            // SAFETY: `wc` and `class_name` remain alive during registration.
+            if unsafe { RegisterClassW(&raw const wc) } == 0 {
+                return None;
+            }
+            let title = to_wide_nul("LIMB");
+            // SAFETY: Class was registered above on this thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    title.as_ptr(),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    h_instance,
+                    ptr::null_mut(),
+                )
+            };
+            if hwnd.is_null() {
+                return None;
+            }
+            let taskbar_name = to_wide_nul("TaskbarCreated");
+            // SAFETY: Registers the shell's broadcast message for explorer restarts.
+            let taskbar_msg = unsafe { RegisterWindowMessageW(taskbar_name.as_ptr()) };
+            TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Release);
+            let tray = Self { hwnd };
+            if !add_tray_icon(hwnd) {
+                return None;
+            }
+            Some(tray)
+        }
+    }
+
+    impl Drop for Tray {
+        fn drop(&mut self) {
+            remove_tray_icon(self.hwnd);
+            TASKBAR_CREATED_MSG.store(0, Ordering::Release);
+            // SAFETY: Owned hidden window created in `Tray::create`.
+            if unsafe { DestroyWindow(self.hwnd) } == 0 {
+                // Best-effort cleanup.
+            }
+        }
+    }
+
+    fn notify_data(hwnd: Handle) -> NotifyIconDataW {
+        let mut sz_tip = [0u16; 128];
+        let title: Vec<u16> = "LIMB".encode_utf16().collect();
+        if let Some(dst) = sz_tip.get_mut(..title.len()) {
+            dst.copy_from_slice(&title);
+        }
+        // SAFETY: Queries the shared stock application icon.
+        let h_icon = unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) };
+        NotifyIconDataW {
+            cb_size: u32::try_from(size_of::<NotifyIconDataW>()).unwrap_or(0),
+            hwnd,
+            u_id: TRAY_ID,
+            u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            u_callback_message: WM_TRAY,
+            h_icon,
+            sz_tip,
+            dw_state: 0,
+            dw_state_mask: 0,
+            sz_info: [0u16; 256],
+            u_timeout_or_version: 0,
+            sz_info_title: [0u16; 64],
+            dw_info_flags: 0,
+            guid_item: [0u8; 16],
+            h_balloon_icon: ptr::null_mut(),
+        }
+    }
+
+    fn add_tray_icon(hwnd: Handle) -> bool {
+        let data = notify_data(hwnd);
+        // SAFETY: `data` is an initialized NOTIFYICONDATAW with matching `cb_size`.
+        unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) != 0 }
+    }
+
+    fn remove_tray_icon(hwnd: Handle) {
+        let data = notify_data(hwnd);
+        // SAFETY: Removes the icon associated with `hwnd`; absent icon is ignored.
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
+    }
+
+    /// Window procedure for the hidden window that owns the tray icon and its menu.
+    ///
+    /// # Safety
+    /// Must only be invoked by Windows as the registered `WNDCLASSW` callback.
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: Handle,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+        if taskbar_msg != 0 && msg == taskbar_msg {
+            let _ = add_tray_icon(hwnd);
+            return 0;
+        }
+        if msg == WM_TRAY && usize::try_from(TRAY_ID).ok() == Some(w_param) {
+            let event = l_param.cast_unsigned();
+            if event == WM_CONTEXTMENU as usize
+                || event == WM_RBUTTONUP as usize
+                || event == WM_LBUTTONUP as usize
+            {
+                show_tray_menu(hwnd);
+            }
+            return 0;
+        }
+        // SAFETY: Forwarding unhandled messages preserves OS behavior.
+        unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+    }
+
+    fn show_tray_menu(hwnd: Handle) {
+        // SAFETY: Creates an unowned popup menu handle.
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return;
+        }
+        let exit_text = to_wide_nul("Exit");
+        // SAFETY: `menu` is valid and `exit_text` outlives the call.
+        let appended = unsafe { AppendMenuW(menu, MF_STRING, 1, exit_text.as_ptr()) };
+        let mut pt = Point::default();
+        // SAFETY: `pt` is a valid out pointer.
+        let got_pt = unsafe { GetCursorPos(&raw mut pt) };
+        if appended != 0 && got_pt != 0 {
+            // SAFETY: Foreground ownership lets the popup menu dismiss on outside click.
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+            // SAFETY: `menu` is valid; TPM_RETURNCMD returns the selection directly.
+            let cmd = unsafe {
+                TrackPopupMenu(
+                    menu,
+                    TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    ptr::null(),
+                )
+            };
+            // SAFETY: Posts WM_NULL to satisfy the documented menu-dismissal sequence.
+            let _ = unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+            if cmd != 0 {
+                // Exit is the only menu item, so any selection quits the message loop.
+                // SAFETY: Posts WM_QUIT to exit the render thread's loop.
+                unsafe { PostQuitMessage(0) };
+            }
+        }
+        // SAFETY: `menu` was created above and is no longer used.
+        let _ = unsafe { DestroyMenu(menu) };
+    }
+
     fn acquire_single_instance() -> Option<Handle> {
         let name = to_wide_nul("Local\\LIMB_CursorMotionBlur_SingleInstance");
         // SAFETY: NUL-terminated UTF-16 mutex name.
@@ -3492,6 +3730,8 @@ mod win32 {
         let Some(mut overlay) = Overlay::create(&class_name, h_instance) else {
             return;
         };
+        // Tray is optional: blur still runs if the shell rejects the icon.
+        let _tray = Tray::create(h_instance);
         let get_band = load_get_window_band();
         let own_band = window_band(overlay.hwnd, get_band).unwrap_or(0);
         shared.own_band.store(own_band, Ordering::Release);
