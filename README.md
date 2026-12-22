@@ -1,8 +1,10 @@
+<img src="src/app/logo.svg" width="96" height="96" alt="LIMB cursor logo">
+
 # LIMB
 
 **L**ive **I**nterpolated **M**otion **B**lur for the mouse cursor on Windows 11.
 
-LIMB runs silently in background (no window or tray icon), renders fading copies of your actual cursor behind fast movements, and automatically configures itself to start when you sign in.
+LIMB runs silently in the system tray (no window), renders fading copies of your actual cursor behind fast movements, and automatically configures itself to start when you sign in.
 
 ## Features & Details
 
@@ -11,6 +13,7 @@ LIMB runs silently in background (no window or tray icon), renders fading copies
 - **Native Appearance:** Preserves your current cursor shape, color, and size across multiple monitors and varying DPI scales.
 - **Fast-Flick Hiding:** Temporarily hides the real hardware pointer during rapid flicks and restores it immediately when you slow down or stop (includes crash/kill recovery on next launch).
 - **Shell UI Safe:** Automatically backs off over higher-privilege Windows shell interfaces (Start, Search, Notification Center, Quick Settings, Task View, and Task Manager) so your cursor never disappears or flickers.
+- **Tray Icon:** Click the LIMB icon in the notification area and choose **Exit** to close it.
 
 > **Known Limitation:** Because `limb.exe` is unsigned and does not inject into `explorer.exe`, Windows restricts it from drawing the blur trail *on top of* the Start Menu, Search, or other elevated system overlays. It stays above standard popups and the taskbar whenever Windows permits.
 
@@ -40,7 +43,7 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LIMB
 
 ## Stopping & Uninstalling
 
-Run the following commands in PowerShell to stop LIMB and remove its startup entry:
+To stop LIMB, click its tray icon and choose **Exit** (or right-click → **Exit**). To also remove its startup entry, run the following in PowerShell:
 
 ```
 Stop-Process -Name limb
